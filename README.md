@@ -18,6 +18,7 @@ Chrono is a Chrome / Chromium extension for extracting subtitles from the curren
 ## Features
 
 - Detects the current Bilibili or YouTube video page.
+- Supports Bilibili Watch Later playback pages (`/list/watchlater/?bvid=BV...`).
 - Lists available subtitle tracks.
 - Extracts the selected subtitle track.
 - Extracts subtitles from detected Bilibili collections or multi-part videos.
@@ -32,7 +33,7 @@ Chrono is a Chrome / Chromium extension for extracting subtitles from the curren
 
 Download the packaged extension from:
 
-- GitHub Releases: `chrono-extension-v0.3.2.zip`
+- GitHub Releases: `chrono-extension-v0.3.3.zip`
 
 Then:
 
@@ -41,7 +42,7 @@ Then:
 3. Click **Load unpacked**.
 4. Extract the zip file.
 5. Select the extracted `extension` directory.
-6. Open a supported video page, for example `https://www.bilibili.com/video/BV...` or `https://www.youtube.com/watch?v=...`.
+6. Open a supported video page, for example `https://www.bilibili.com/video/BV...`, `https://www.bilibili.com/list/watchlater/?bvid=BV...`, or `https://www.youtube.com/watch?v=...`.
 7. Click the Chrono extension icon.
 
 ## Usage

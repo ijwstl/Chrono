@@ -16,9 +16,13 @@
 
   function parseBilibiliVideoId(input = location.href) {
     const url = new URL(input, location.href);
-    const match = url.pathname.match(/\/video\/(BV[a-zA-Z0-9]+)/i);
-    if (!match) throw new Error("Could not parse BV id from the current page.");
-    return match[1];
+    const pathVideoId = url.pathname.match(/^\/video\/(BV[a-zA-Z0-9]+)(?:\/|$)/i)?.[1];
+    if (pathVideoId) return pathVideoId;
+
+    const videoId = /^\/list\/watchlater\/?$/.test(url.pathname) ? url.searchParams.get("bvid") : "";
+    if (/^BV[a-zA-Z0-9]+$/i.test(videoId || "")) return videoId;
+
+    throw new Error("Could not parse BV id from the current page.");
   }
 
   async function fetchJson(url, init = {}) {

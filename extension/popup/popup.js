@@ -189,7 +189,7 @@ async function init() {
     nodes.loadTracksButton.disabled = true;
     nodes.extractModeTabs.hidden = true;
     selectExtractMode("single");
-    setMessage("支持 https://www.bilibili.com/video/BV... 和 https://www.youtube.com/watch?v=... 页面。", true);
+    setMessage("支持 B 站视频、稍后观看播放页和 YouTube 视频页面。", true);
     return;
   }
 
@@ -1214,7 +1214,12 @@ function getSupportedPlatform(url) {
 }
 
 function isBilibiliVideoUrl(url) {
-  return /^https:\/\/www\.bilibili\.com\/video\/BV/i.test(url || "");
+  try {
+    const parsed = new URL(url || "");
+    return parsed.origin === "https://www.bilibili.com" && Boolean(parseBilibiliVideoId(url));
+  } catch (_error) {
+    return false;
+  }
 }
 
 function isYouTubeVideoUrl(url) {
@@ -1233,7 +1238,17 @@ function parsePlatformVideoId(url, platform) {
 }
 
 function parseBilibiliVideoId(url) {
-  return (url || "").match(/\/video\/(BV[a-zA-Z0-9]+)/i)?.[1] || "";
+  try {
+    const parsed = new URL(url || "");
+    const pathVideoId = parsed.pathname.match(/^\/video\/(BV[a-zA-Z0-9]+)(?:\/|$)/i)?.[1];
+    if (pathVideoId) return pathVideoId;
+    if (!/^\/list\/watchlater\/?$/.test(parsed.pathname)) return "";
+
+    const videoId = parsed.searchParams.get("bvid") || "";
+    return /^BV[a-zA-Z0-9]+$/i.test(videoId) ? videoId : "";
+  } catch (_error) {
+    return "";
+  }
 }
 
 function parseYouTubeVideoId(url) {

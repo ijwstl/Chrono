@@ -2,6 +2,7 @@ const state = {
   tab: null,
   metadata: null,
   tracks: [],
+  translationLanguages: [],
   collection: null,
   extractMode: "single",
   result: null,
@@ -27,6 +28,7 @@ const RESULT_CACHE_CHUNK_PREFIX = "chronoLastSubtitleResultChunk";
 const RESULT_CACHE_VERSION = 1;
 const RESULT_CACHE_CHUNK_SIZE = 240000;
 const JSON_TIME_FIELDS = new Set(["startSeconds", "endSeconds", "durationSeconds"]);
+const COMMON_TRANSLATION_LANGUAGES = ["zh-Hans", "zh-Hant", "en", "ja", "ko", "fr", "de", "es"];
 
 const AI_PROVIDERS = {
   openai: {
@@ -134,6 +136,8 @@ const nodes = {
   videoAuthor: document.getElementById("videoAuthor"),
   loadTracksButton: document.getElementById("loadTracksButton"),
   trackSelect: document.getElementById("trackSelect"),
+  translationField: document.getElementById("translationField"),
+  translationSelect: document.getElementById("translationSelect"),
   extractModeTabs: document.getElementById("extractModeTabs"),
   singleModeButton: document.getElementById("singleModeButton"),
   collectionModeButton: document.getElementById("collectionModeButton"),
@@ -187,6 +191,8 @@ async function init() {
     nodes.videoTitle.textContent = "请打开 B 站或 YouTube 视频页面";
     nodes.videoId.textContent = "-";
     nodes.loadTracksButton.disabled = true;
+    nodes.translationField.hidden = true;
+    nodes.translationSelect.disabled = true;
     nodes.extractModeTabs.hidden = true;
     selectExtractMode("single");
     setMessage("支持 B 站视频、稍后观看播放页和 YouTube 视频页面。", true);
@@ -205,6 +211,9 @@ async function init() {
 
 function bindEvents() {
   nodes.loadTracksButton.addEventListener("click", loadTracks);
+  nodes.trackSelect.addEventListener("change", () => {
+    renderTranslationLanguages(nodes.translationSelect.value);
+  });
   nodes.singleModeButton.addEventListener("click", () => selectExtractMode("single"));
   nodes.collectionModeButton.addEventListener("click", () => selectExtractMode("collection"));
   nodes.extractButton.addEventListener("click", extractSubtitle);
@@ -234,6 +243,7 @@ async function loadTracks() {
     const data = await sendToContent(getMessageType("getTracks"));
     state.metadata = data;
     state.tracks = data.availableTracks || [];
+    state.translationLanguages = data.translationLanguages || [];
     state.collection = data.collection?.items?.length ? data.collection : null;
     state.extractMode = "single";
     state.result = null;
@@ -247,6 +257,7 @@ async function loadTracks() {
     nodes.videoAuthor.textContent = data.author ? `${getPlatformAuthorLabel(data.platform)}：${data.author}` : "";
 
     renderTracks();
+    renderTranslationLanguages();
 
     if (!state.tracks.length) {
       nodes.extractButton.disabled = true;
@@ -259,7 +270,8 @@ async function loadTracks() {
     updateCollectionButton();
     const collectionCount = getCollectionItems().length;
     const collectionSuffix = collectionCount > 1 ? `，检测到合集 ${collectionCount} 个视频。` : "";
-    setMessage(`找到 ${state.tracks.length} 条字幕轨道${collectionSuffix}`);
+    const translationSuffix = canTranslateTrack(getSelectedTrack()) ? "，支持自动翻译。" : "";
+    setMessage(`找到 ${state.tracks.length} 条字幕轨道${collectionSuffix || translationSuffix}`);
   } catch (error) {
     setMessage(error.message, true);
   } finally {
@@ -346,6 +358,8 @@ async function extractSubtitle() {
     state.result = null;
     state.activeResult = null;
     state.summary = "";
+    state.translationLanguages = [];
+    renderTranslationLanguages();
     nodes.extractButton.disabled = true;
     nodes.summarizeButton.disabled = true;
     resetSummary();
@@ -353,18 +367,22 @@ async function extractSubtitle() {
     return;
   }
 
-  const track = state.tracks.find((item) => item.id === nodes.trackSelect.value);
+  const track = getSelectedTrack();
   if (!track) {
     setMessage("请先选择字幕语言。", true);
     return;
   }
 
+  const translationLanguage = getSelectedTranslationLanguage(track);
   setBusy(nodes.extractButton, true, "提取中");
-  setMessage("正在拉取字幕内容。");
+  setMessage(translationLanguage
+    ? `正在拉取自动翻译字幕（${translationLanguage.label || translationLanguage.language}）。`
+    : "正在拉取字幕内容。");
 
   try {
     const data = await sendToContent(getMessageType("extractSubtitle"), {
       track,
+      translationLanguage,
       metadata: state.metadata,
       availableTracks: state.tracks
     });
@@ -464,6 +482,85 @@ function renderTracks() {
   nodes.trackSelect.disabled = false;
 }
 
+function getSelectedTrack() {
+  return state.tracks.find((item) => item.id === nodes.trackSelect.value) || null;
+}
+
+function canTranslateTrack(track) {
+  const platform = state.metadata?.platform || track?.platform || getSupportedPlatform(state.tab?.url);
+  return platform === "youtube" && Boolean(track?.isTranslatable) && state.translationLanguages.length > 0;
+}
+
+function getTranslationOptionsForTrack(track) {
+  if (!canTranslateTrack(track)) return [];
+  const sourceLanguage = String(track.language || "").toLowerCase();
+  return state.translationLanguages.filter(
+    (item) => item?.language && item.language.toLowerCase() !== sourceLanguage
+  );
+}
+
+function renderTranslationLanguages(preferredLanguage = "") {
+  const track = getSelectedTrack();
+  const options = getTranslationOptionsForTrack(track);
+
+  nodes.translationSelect.innerHTML = "";
+  const noneOption = document.createElement("option");
+  noneOption.value = "";
+  noneOption.textContent = "不翻译（原字幕）";
+  nodes.translationSelect.appendChild(noneOption);
+
+  if (!options.length) {
+    nodes.translationSelect.value = "";
+    nodes.translationSelect.disabled = true;
+    nodes.translationField.hidden = true;
+    return;
+  }
+
+  const optionByCode = new Map(options.map((item) => [item.language, item]));
+  const commonOptions = COMMON_TRANSLATION_LANGUAGES
+    .map((code) => optionByCode.get(code))
+    .filter(Boolean);
+  const commonCodes = new Set(commonOptions.map((item) => item.language));
+  const otherOptions = options.filter((item) => !commonCodes.has(item.language));
+
+  if (commonOptions.length) {
+    const commonGroup = document.createElement("optgroup");
+    commonGroup.label = "常用语言";
+    for (const item of commonOptions) {
+      commonGroup.appendChild(createTranslationOption(item));
+    }
+    nodes.translationSelect.appendChild(commonGroup);
+  }
+
+  if (otherOptions.length) {
+    const otherGroup = document.createElement("optgroup");
+    otherGroup.label = commonOptions.length ? "全部语言" : "可选语言";
+    for (const item of otherOptions) {
+      otherGroup.appendChild(createTranslationOption(item));
+    }
+    nodes.translationSelect.appendChild(otherGroup);
+  }
+
+  nodes.translationSelect.value = optionByCode.has(preferredLanguage) ? preferredLanguage : "";
+  nodes.translationSelect.disabled = false;
+  nodes.translationField.hidden = false;
+}
+
+function createTranslationOption(item) {
+  const option = document.createElement("option");
+  option.value = item.language;
+  option.textContent = item.label && item.label !== item.language
+    ? `${item.label} (${item.language})`
+    : item.language;
+  return option;
+}
+
+function getSelectedTranslationLanguage(track) {
+  const code = nodes.translationSelect.value;
+  if (!code || !canTranslateTrack(track)) return null;
+  return getTranslationOptionsForTrack(track).find((item) => item.language === code) || null;
+}
+
 function renderResult(result) {
   nodes.resultPanel.hidden = false;
   state.activeResult = result;
@@ -489,6 +586,7 @@ async function restoreCachedResult(platform, videoId) {
 
   state.metadata = cache.metadata || null;
   state.tracks = cache.tracks || cache.result?.availableTracks || [];
+  state.translationLanguages = cache.translationLanguages || state.metadata?.translationLanguages || [];
   state.collection = cache.collection || state.metadata?.collection || cache.result?.collection || null;
   state.result = cache.result;
   state.activeResult = cache.result;
@@ -504,6 +602,10 @@ async function restoreCachedResult(platform, videoId) {
   if (cache.selectedTrackId && state.tracks.some((track) => track.id === cache.selectedTrackId)) {
     nodes.trackSelect.value = cache.selectedTrackId;
   }
+  const restoredTranslationLanguage = cache.selectedTranslationLanguage
+    || (cache.result?.selectedTrack?.translated ? cache.result.selectedTrack.tlang : "")
+    || "";
+  renderTranslationLanguages(restoredTranslationLanguage);
   nodes.extractButton.disabled = !state.tracks.length;
   updateCollectionButton();
   renderResult(state.result);
@@ -538,8 +640,10 @@ async function saveResultCache() {
     platform,
     videoId,
     selectedTrackId: nodes.trackSelect.value,
+    selectedTranslationLanguage: nodes.translationSelect.value,
     metadata: state.metadata,
     tracks: state.tracks,
+    translationLanguages: state.translationLanguages,
     collection: state.collection,
     result: state.result,
     summary: state.summary
@@ -1010,6 +1114,9 @@ function buildMarkdown(result) {
     `video_id: ${escapeYaml(result.videoId)}`,
     `source: ${escapeYaml(result.url)}`,
     `subtitle_language: ${escapeYaml(result.selectedTrack.language)}`,
+    ...(result.selectedTrack.translated && result.selectedTrack.sourceLanguage
+      ? [`source_subtitle_language: ${escapeYaml(result.selectedTrack.sourceLanguage)}`]
+      : []),
     "---",
     "",
     `# ${result.title}`,

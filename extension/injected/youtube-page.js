@@ -1,7 +1,8 @@
 (() => {
   const EXTENSION_SOURCE = "browser-caption-extension";
   const PAGE_SOURCE = "browser-caption-extension-page";
-  const observedTimedTextUrls = [];
+  const observedTimedTextEntries = [];
+  let observedTimedTextSeq = 0;
   let latestPlayerResponse = null;
 
   installTimedTextRecorder();
@@ -110,6 +111,7 @@
 
   function readText(node) {
     if (!node) return "";
+    if (typeof node === "string") return node;
     if (node.simpleText) return node.simpleText;
     if (Array.isArray(node.runs)) return node.runs.map((run) => run.text || "").join("");
     return "";
@@ -130,17 +132,49 @@
       name: trackUrl.searchParams.get("name") || "",
       variant: trackUrl.searchParams.get("variant") || "",
       vssId: track.vssId || track.vss_id || "",
+      isTranslatable: Boolean(track.isTranslatable),
       url: track.baseUrl
     };
+  }
+
+  function normalizeTranslationLanguages(languages) {
+    const seen = new Set();
+    return (Array.isArray(languages) ? languages : [])
+      .map((item) => {
+        const language = String(item?.languageCode || "").trim();
+        const label = readText(item?.languageName) || language;
+        if (!language || seen.has(language)) return null;
+        seen.add(language);
+        return { language, label };
+      })
+      .filter(Boolean);
+  }
+
+  function getTranslationLanguages(renderer) {
+    const fromRenderer = normalizeTranslationLanguages(renderer?.translationLanguages);
+    if (fromRenderer.length) return fromRenderer;
+
+    const player = document.querySelector("#movie_player");
+    if (typeof player?.getOption !== "function") return [];
+
+    try {
+      return normalizeTranslationLanguages(player.getOption("captions", "translationLanguages"));
+    } catch (_error) {
+      return [];
+    }
   }
 
   function getTracks() {
     const response = getPlayerResponse();
     const details = response.videoDetails || {};
-    const tracks = response.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+    const renderer = response.captions?.playerCaptionsTracklistRenderer || {};
+    const tracks = renderer.captionTracks || [];
     const availableTracks = tracks
       .filter((track) => track.baseUrl)
       .map(normalizeTrack);
+    const translationLanguages = availableTracks.some((track) => track.isTranslatable)
+      ? getTranslationLanguages(renderer)
+      : [];
 
     return {
       platform: "youtube",
@@ -150,7 +184,27 @@
       author: details.author,
       durationSeconds: Number(details.lengthSeconds) || undefined,
       availableTracks,
+      translationLanguages,
       warnings: availableTracks.length ? [] : ["Current YouTube video did not expose subtitle tracks."]
+    };
+  }
+
+  function normalizeSelectedTranslation(translationLanguage, track) {
+    const language = String(translationLanguage?.language || translationLanguage?.languageCode || "").trim();
+    if (!language) return null;
+
+    if (track?.isTranslatable === false) {
+      throw new Error("The selected YouTube subtitle track does not support auto-translation.");
+    }
+
+    if (language.toLowerCase() === String(track?.language || "").toLowerCase()) {
+      return null;
+    }
+
+    const label = String(translationLanguage?.label || readText(translationLanguage?.languageName) || language).trim();
+    return {
+      language,
+      label: label || language
     };
   }
 
@@ -158,21 +212,39 @@
     const track = payload?.track;
     if (!track?.url) throw new Error("No subtitle track URL was provided.");
 
+    const translation = normalizeSelectedTranslation(payload?.translationLanguage, track);
+    const targetLanguage = translation?.language || "";
     const currentVideoId = parseYouTubeVideoId();
     const metadata = payload.metadata?.videoId === currentVideoId ? payload.metadata : getTracks();
-    const subtitleUrl = buildSubtitleUrl(track, metadata);
-    const nativeSegments = extractNativeTextTrackSegments(track);
-    const { url: fetchedUrl, segments, diagnostics } = nativeSegments.length
-      ? { url: "native-text-track", segments: nativeSegments, diagnostics: "" }
-      : await fetchYouTubeSubtitleSegments(subtitleUrl, track, metadata);
+    const subtitleUrl = buildSubtitleUrl(track, metadata, "", targetLanguage);
+    const nativeSegments = targetLanguage ? [] : extractNativeTextTrackSegments(track);
+    const { url: fetchedUrl, segments, diagnostics, rateLimited } = nativeSegments.length
+      ? { url: "native-text-track", segments: nativeSegments, diagnostics: "", rateLimited: false }
+      : await fetchYouTubeSubtitleSegments(subtitleUrl, track, metadata, translation);
     if (!segments.length) {
+      if (rateLimited) {
+        throw new Error(`YouTube 暂时限制了字幕请求（HTTP 429），请稍后再试。 ${diagnostics}`.trim());
+      }
       throw new Error(`Subtitle file was fetched, but it had no readable text segments. ${diagnostics}`.trim());
     }
 
-    const selectedTrack = {
-      ...track,
-      url: fetchedUrl
-    };
+    const selectedTrack = targetLanguage
+      ? {
+          ...track,
+          sourceLanguage: track.language,
+          sourceLabel: track.label,
+          language: targetLanguage,
+          tlang: targetLanguage,
+          label: `${translation.label} 自动翻译`,
+          source: "auto-translated",
+          translated: true,
+          translationLanguage: translation,
+          url: fetchedUrl
+        }
+      : {
+          ...track,
+          url: fetchedUrl
+        };
 
     return {
       platform: "youtube",
@@ -220,9 +292,9 @@
     return normalizedLeft === normalizedRight || normalizedLeft.split("-")[0] === normalizedRight.split("-")[0];
   }
 
-  function buildSubtitleUrl(track, metadata, sessionUrl = "") {
+  function buildSubtitleUrl(track, metadata, sessionUrl = "", targetLanguage = "") {
     const videoId = parseYouTubeVideoId() || metadata?.videoId;
-    const observedUrl = sessionUrl || findObservedTimedTextUrl(videoId, track.language);
+    const observedUrl = sessionUrl || findObservedTimedTextUrl(videoId, track.language, targetLanguage);
     const sourceUrl = observedUrl || track.url;
     const parsed = new URL(sourceUrl, location.href);
     const trackParams = new URL(track.url, location.href).searchParams;
@@ -236,8 +308,12 @@
 
     copyOptionalParam(parsed.searchParams, trackParams, "name");
     copyOptionalParam(parsed.searchParams, trackParams, "kind");
-    copyOptionalParam(parsed.searchParams, trackParams, "tlang");
     copyOptionalParam(parsed.searchParams, trackParams, "variant");
+    if (targetLanguage) {
+      parsed.searchParams.set("tlang", targetLanguage);
+    } else {
+      copyOptionalParam(parsed.searchParams, trackParams, "tlang");
+    }
 
     if (track.kind && !parsed.searchParams.has("kind")) {
       parsed.searchParams.set("kind", track.kind);
@@ -246,25 +322,31 @@
     return parsed.toString();
   }
 
+  function setParamIfMissing(params, key, value) {
+    if (value && !params.has(key)) {
+      params.set(key, value);
+    }
+  }
+
   function applyYouTubeClientParams(params) {
     const client = getInnertubeClient();
     const browser = getBrowserVersion();
     const platform = navigator.platform || "Macintosh";
 
-    params.set("c", client.clientName || "WEB");
-    if (client.clientVersion) params.set("cver", client.clientVersion);
-    params.set("cplayer", "UNIPLAYER");
-    params.set("cbr", browser.name);
-    params.set("cbrver", browser.version);
-    params.set("cbrand", "apple");
-    params.set("cos", platform.includes("Mac") ? "Macintosh" : platform);
-    params.set("cosver", "10_15_7");
-    params.set("cplatform", "DESKTOP");
-
-    if (client.hl) params.set("hl", client.hl);
+    setParamIfMissing(params, "c", client.clientName || "WEB");
+    setParamIfMissing(params, "cver", client.clientVersion);
+    setParamIfMissing(params, "cplayer", "UNIPLAYER");
+    setParamIfMissing(params, "cbr", browser.name);
+    setParamIfMissing(params, "cbrver", browser.version);
+    setParamIfMissing(params, "cbrand", "apple");
+    setParamIfMissing(params, "cos", platform.includes("Mac") ? "Macintosh" : platform);
+    setParamIfMissing(params, "cosver", "10_15_7");
+    setParamIfMissing(params, "cplatform", "DESKTOP");
+    setParamIfMissing(params, "hl", client.hl);
   }
 
   function applyYouTubeIntegrityParams(params, playerResponse) {
+    if (params.has("pot")) return;
     const poToken = findPoToken(playerResponse);
     if (!poToken) return;
 
@@ -337,8 +419,11 @@
     }
   }
 
-  function findObservedTimedTextUrl(videoId, language) {
+  function findObservedTimedTextUrl(videoId, language, targetLanguage = "") {
     const timedTextUrls = getObservedTimedTextUrls(videoId).reverse();
+
+    const exactMatchWithPot = timedTextUrls.find((url) => urlHasLanguageAndPot(url, language, targetLanguage));
+    if (exactMatchWithPot) return exactMatchWithPot;
 
     const sameLanguageWithPot = timedTextUrls.find((url) => urlHasLanguageAndPot(url, language));
     if (sameLanguageWithPot) return sameLanguageWithPot;
@@ -355,10 +440,12 @@
     return "";
   }
 
-  function urlHasLanguageAndPot(url, language) {
+  function urlHasLanguageAndPot(url, language, targetLanguage) {
     try {
       const params = new URL(url, location.href).searchParams;
-      return params.get("lang") === language && params.has("pot");
+      if (params.get("lang") !== language || !params.has("pot")) return false;
+      if (targetLanguage === undefined) return true;
+      return (params.get("tlang") || "") === targetLanguage;
     } catch (_error) {
       return false;
     }
@@ -395,7 +482,7 @@
     };
     const clearForNavigation = () => {
       latestPlayerResponse = null;
-      observedTimedTextUrls.length = 0;
+      observedTimedTextEntries.length = 0;
     };
 
     window.addEventListener("yt-navigate-start", clearForNavigation);
@@ -436,8 +523,9 @@
   function recordTimedTextUrl(url) {
     if (!url || !/\/api\/timedtext\?/i.test(String(url))) return;
     const absoluteUrl = new URL(url, location.href).toString();
-    observedTimedTextUrls.push(absoluteUrl);
-    if (observedTimedTextUrls.length > 20) observedTimedTextUrls.shift();
+    observedTimedTextSeq += 1;
+    observedTimedTextEntries.push({ seq: observedTimedTextSeq, url: absoluteUrl });
+    if (observedTimedTextEntries.length > 30) observedTimedTextEntries.shift();
   }
 
   function copyOptionalParam(target, source, key) {
@@ -449,26 +537,35 @@
     }
   }
 
-  async function fetchYouTubeSubtitleSegments(subtitleUrl, track, metadata) {
+  async function fetchYouTubeSubtitleSegments(subtitleUrl, track, metadata, translation = null) {
+    const targetLanguage = translation?.language || "";
     const attempts = [];
     const initialResult = await tryYouTubeSubtitleUrls(subtitleUrl, attempts);
     if (initialResult.segments.length) return initialResult;
 
     const videoId = parseYouTubeVideoId() || metadata?.videoId;
-    const capturedUrl = await forcePlayerTimedTextUrl(track, videoId);
-    if (capturedUrl) {
-      const sessionSubtitleUrl = buildSubtitleUrl(track, metadata, capturedUrl);
-      const sessionResult = await tryYouTubeSubtitleUrls(sessionSubtitleUrl, attempts);
-      if (sessionResult.segments.length) return sessionResult;
+    let capturedUrl = "";
+    let rateLimited = initialResult.rateLimited;
+
+    if (!rateLimited) {
+      capturedUrl = await forcePlayerTimedTextUrl(track, videoId, translation);
+      if (capturedUrl) {
+        const sessionSubtitleUrl = buildSubtitleUrl(track, metadata, capturedUrl, targetLanguage);
+        const sessionResult = await tryYouTubeSubtitleUrls(sessionSubtitleUrl, attempts);
+        if (sessionResult.segments.length) return sessionResult;
+        rateLimited = rateLimited || sessionResult.rateLimited;
+      }
     }
 
-    const finalUrl = capturedUrl ? buildSubtitleUrl(track, metadata, capturedUrl) : subtitleUrl;
+    const finalUrl = capturedUrl ? buildSubtitleUrl(track, metadata, capturedUrl, targetLanguage) : subtitleUrl;
     return {
       url: finalUrl,
       segments: [],
+      rateLimited,
       diagnostics: [
         `url=${redactUrlForDiagnostics(finalUrl)}`,
         `hasPot=${new URL(finalUrl, location.href).searchParams.has("pot")}`,
+        `tlang=${targetLanguage || "none"}`,
         `observedTimedText=${getObservedTimedTextUrls(videoId).length}`,
         `attempts=${attempts.join(", ") || "none"}`
       ].join("; ")
@@ -482,6 +579,7 @@
       withQueryParam(subtitleUrl, "fmt", "vtt")
     ].filter((url, index, values) => values.indexOf(url) === index);
 
+    let rateLimited = false;
     for (const url of urls) {
       const format = new URL(url, location.href).searchParams.get("fmt") || "default";
       try {
@@ -489,25 +587,33 @@
         const segments = parseYouTubeSubtitle(rawText);
         attempts.push(`${format}:${describeYouTubeSubtitleBody(rawText)}`);
         if (segments.length) {
-          return { url, segments, diagnostics: "" };
+          return { url, segments, diagnostics: "", rateLimited: false };
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         attempts.push(`${format}:error=${message.replace(/ for https?:\/\/\S+$/, "")}`);
+        if (/\bHTTP 429\b/i.test(message)) {
+          rateLimited = true;
+          break;
+        }
       }
     }
 
-    return { url: subtitleUrl, segments: [], diagnostics: "" };
+    return { url: subtitleUrl, segments: [], diagnostics: "", rateLimited };
   }
 
-  async function forcePlayerTimedTextUrl(track, videoId) {
+  async function forcePlayerTimedTextUrl(track, videoId, translation = null) {
     const player = document.querySelector("#movie_player");
     if (!player || typeof player.setOption !== "function") return "";
 
-    const playerTrack = getPlayerCaptionTrack(track);
-    if (!playerTrack) return "";
+    const basePlayerTrack = getPlayerCaptionTrack(track);
+    if (!basePlayerTrack) return "";
+    const translatedPlayerTrack = translation?.language
+      ? getPlayerCaptionTrack(track, translation)
+      : null;
 
-    const previousUrl = getLatestTimedTextUrlWithPot(videoId);
+    const startSeq = observedTimedTextSeq;
+    const beforeUrls = new Set(getObservedTimedTextUrls(videoId));
     let wasSubtitlesOn = false;
     try {
       wasSubtitlesOn = typeof player.isSubtitlesOn === "function" && player.isSubtitlesOn();
@@ -526,21 +632,51 @@
       await delay(400);
       if (typeof player.loadModule === "function") player.loadModule("captions");
       await delay(800);
-      player.setOption("captions", "track", playerTrack);
 
-      const deadline = Date.now() + 3500;
-      while (Date.now() < deadline) {
-        const capturedUrl = getLatestTimedTextUrlWithPot(videoId);
-        if (capturedUrl && capturedUrl !== previousUrl) return capturedUrl;
-        await delay(200);
+      if (translatedPlayerTrack) {
+        player.setOption("captions", "track", translatedPlayerTrack);
+        const translatedCapture = await waitForTimedTextUrlWithPot(
+          videoId,
+          startSeq,
+          beforeUrls,
+          track.language,
+          translation.language,
+          3000
+        );
+        if (translatedCapture) return translatedCapture;
+
+        const fallbackFromLoad = getNewTimedTextUrlsWithPot(videoId, startSeq, beforeUrls).at(-1);
+        if (fallbackFromLoad) return fallbackFromLoad;
+
+        player.setOption("captions", "track", basePlayerTrack);
+        return await waitForTimedTextUrlWithPot(videoId, startSeq, beforeUrls, track.language, "", 2500);
       }
-      return "";
+
+      player.setOption("captions", "track", basePlayerTrack);
+      return await waitForTimedTextUrlWithPot(videoId, startSeq, beforeUrls, track.language, "", 3500);
     } finally {
       restorePlayerCaptionState(player, wasSubtitlesOn, previousTrack);
     }
   }
 
-  function getPlayerCaptionTrack(track) {
+  async function waitForTimedTextUrlWithPot(videoId, startSeq, beforeUrls, language, targetLanguage, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const candidates = getNewTimedTextUrlsWithPot(videoId, startSeq, beforeUrls).reverse();
+      if (targetLanguage) {
+        const translatedMatch = candidates.find((url) => urlHasLanguageAndPot(url, language, targetLanguage));
+        if (translatedMatch) return translatedMatch;
+      } else if (candidates.length) {
+        const exactMatch = candidates.find((url) => urlHasLanguageAndPot(url, language, ""));
+        return exactMatch || candidates[0];
+      }
+      await delay(200);
+    }
+
+    return "";
+  }
+
+  function getPlayerCaptionTrack(track, translation = null) {
     let playerResponse;
     try {
       playerResponse = getPlayerResponse();
@@ -566,6 +702,12 @@
     };
     const variant = rawUrl.searchParams.get("variant") || track.variant;
     if (variant) playerTrack.variant = variant;
+    if (translation?.language) {
+      playerTrack.translationLanguage = {
+        languageCode: translation.language,
+        languageName: translation.label || translation.language
+      };
+    }
     return playerTrack;
   }
 
@@ -587,24 +729,40 @@
   function getObservedTimedTextUrls(videoId) {
     return [
       ...performance.getEntriesByType("resource").map((entry) => entry.name),
-      ...observedTimedTextUrls
+      ...observedTimedTextEntries.map((entry) => entry.url)
     ]
       .filter((url, index, urls) => urls.indexOf(url) === index)
+      .filter((url) => isTimedTextUrlForVideo(url, videoId));
+  }
+
+  function getNewTimedTextUrlsWithPot(videoId, startSeq, beforeUrls) {
+    const fromEntries = observedTimedTextEntries
+      .filter((entry) => entry.seq > startSeq)
+      .map((entry) => entry.url);
+    const fromPerformance = performance.getEntriesByType("resource")
+      .map((entry) => entry.name)
+      .filter((url) => !beforeUrls.has(url));
+
+    return [...fromPerformance, ...fromEntries]
+      .filter((url, index, urls) => urls.indexOf(url) === index)
+      .filter((url) => isTimedTextUrlForVideo(url, videoId))
       .filter((url) => {
         try {
-          const parsed = new URL(url, location.href);
-          return /\/api\/timedtext$/i.test(parsed.pathname)
-            && (!videoId || parsed.searchParams.get("v") === videoId);
+          return new URL(url, location.href).searchParams.has("pot");
         } catch (_error) {
           return false;
         }
       });
   }
 
-  function getLatestTimedTextUrlWithPot(videoId) {
-    return getObservedTimedTextUrls(videoId)
-      .filter((url) => new URL(url, location.href).searchParams.has("pot"))
-      .at(-1) || "";
+  function isTimedTextUrlForVideo(url, videoId) {
+    try {
+      const parsed = new URL(url, location.href);
+      return /\/api\/timedtext$/i.test(parsed.pathname)
+        && (!videoId || parsed.searchParams.get("v") === videoId);
+    } catch (_error) {
+      return false;
+    }
   }
 
   function delay(milliseconds) {
@@ -713,10 +871,21 @@
 
   function parseYouTubeXml(rawText) {
     const documentXml = new DOMParser().parseFromString(rawText, "text/xml");
-    return Array.from(documentXml.querySelectorAll("text"))
+    const textNodes = Array.from(documentXml.querySelectorAll("text"));
+    if (textNodes.length) {
+      return textNodes
+        .map((node) => ({
+          startSeconds: Number(node.getAttribute("start")),
+          durationSeconds: Number(node.getAttribute("dur")) || undefined,
+          text: (node.textContent || "").replace(/\s+/g, " ").trim()
+        }))
+        .filter((item) => Number.isFinite(item.startSeconds) && item.text.length > 0);
+    }
+
+    return Array.from(documentXml.querySelectorAll("p"))
       .map((node) => ({
-        startSeconds: Number(node.getAttribute("start")),
-        durationSeconds: Number(node.getAttribute("dur")) || undefined,
+        startSeconds: parseMilliseconds(node.getAttribute("t")),
+        durationSeconds: parseMilliseconds(node.getAttribute("d")) || undefined,
         text: (node.textContent || "").replace(/\s+/g, " ").trim()
       }))
       .filter((item) => Number.isFinite(item.startSeconds) && item.text.length > 0);

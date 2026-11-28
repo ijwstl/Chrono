@@ -21,6 +21,7 @@ Chrono is a Chrome / Chromium extension for extracting subtitles from the curren
 - Supports Bilibili Watch Later playback pages (`/list/watchlater/?bvid=BV...`).
 - Lists available subtitle tracks.
 - Extracts the selected subtitle track.
+- Supports extracting YouTube auto-translated subtitles for translatable tracks.
 - Extracts subtitles from detected Bilibili collections or multi-part videos.
 - Previews subtitle segments in the popup.
 - Exports transcripts as Markdown, SRT, TXT, or JSON.
@@ -33,7 +34,7 @@ Chrono is a Chrome / Chromium extension for extracting subtitles from the curren
 
 Download the packaged extension from:
 
-- GitHub Releases: `chrono-extension-v0.3.3.zip`
+- GitHub Releases: `chrono-extension-v0.3.4.zip`
 
 Then:
 
@@ -49,6 +50,7 @@ Then:
 
 1. Click **获取字幕轨道** to load available subtitle tracks.
 2. Select a subtitle language.
+   - On YouTube videos with translatable tracks, optionally select a target language under **自动翻译（YouTube）**.
 3. Click **提取字幕**.
    - On Bilibili collection or multi-part pages, choose a range, then click **提取合集** to batch extract subtitles with the selected language.
    - After batch extraction, choose **合集总览** or a single video in the result list before exporting or generating an AI summary.

@@ -256,6 +256,7 @@ button.copied {
   background: #f5f7fb;
 }
 
+.field[hidden],
 .mode-tabs[hidden],
 .extract-panel[hidden] {
   display: none;
